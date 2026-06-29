@@ -34,12 +34,38 @@ Each day's file groups commits by project:
 
 - Git ≥ 2.9
 - Bash (macOS or Linux)
+- `curl`
 
 ---
 
 ## Installation
 
-### Option A — Clone and install
+### One-liner (recommended)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/YOUR_USERNAME/kwiknote/main/get.sh | bash
+```
+
+That's it. No cloning, no manual steps. The script fetches the latest release, extracts it, and runs the installer automatically.
+
+After it finishes, reload your shell:
+
+```bash
+source ~/.zshrc    # or ~/.bashrc
+```
+
+Then verify:
+
+```bash
+kwiknote help
+```
+
+---
+
+### Other installation options
+
+<details>
+<summary>Clone and install manually</summary>
 
 ```bash
 git clone https://github.com/YOUR_USERNAME/kwiknote.git
@@ -47,7 +73,10 @@ cd kwiknote
 bash install.sh
 ```
 
-### Option B — Download a release tarball
+</details>
+
+<details>
+<summary>Download a release tarball manually</summary>
 
 ```bash
 curl -L https://github.com/YOUR_USERNAME/kwiknote/releases/latest/download/kwiknote.tar.gz | tar xz
@@ -55,26 +84,7 @@ cd kwiknote-*
 bash install.sh
 ```
 
-### Option C — One-liner (latest release)
-
-```bash
-curl -fsSL https://github.com/YOUR_USERNAME/kwiknote/releases/latest/download/install.sh | bash
-```
-
-> **Note:** The one-liner approach downloads and runs `install.sh` directly.  
-> Review the script before piping to bash if you prefer.
-
-After installation, restart your shell or source your RC file:
-
-```bash
-source ~/.zshrc    # or ~/.bashrc
-```
-
-Verify:
-
-```bash
-kwiknote help
-```
+</details>
 
 ---
 

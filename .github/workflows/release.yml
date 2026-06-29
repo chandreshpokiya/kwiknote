@@ -25,11 +25,13 @@ jobs:
           DIRNAME="kwiknote-${VERSION}"
 
           mkdir -p "dist/$DIRNAME"
-          cp -r hooks bin config install.sh uninstall.sh README.md .version "dist/$DIRNAME/"
+          cp -r hooks bin config install.sh uninstall.sh get.sh README.md .version "dist/$DIRNAME/"
 
           cd dist
           tar --owner=0 --group=0 -czf "kwiknote-${VERSION}.tar.gz" "$DIRNAME/"
           sha256sum "kwiknote-${VERSION}.tar.gz" > "kwiknote-${VERSION}.tar.gz.sha256"
+          # Also publish get.sh as a standalone asset for one-liner installs
+          cp "$DIRNAME/get.sh" get.sh
 
       - name: Build release zip
         run: |
@@ -56,5 +58,6 @@ jobs:
             dist/kwiknote-${{ steps.version.outputs.version }}.tar.gz
             dist/kwiknote-${{ steps.version.outputs.version }}.tar.gz.sha256
             dist/kwiknote-${{ steps.version.outputs.version }}.zip
+            dist/get.sh
           draft: false
           prerelease: false
