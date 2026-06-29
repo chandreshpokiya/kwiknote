@@ -1,0 +1,12 @@
+# kwiknote — repo title mapping
+# Format: <repo-folder-name>=<Friendly Title>
+# Lines starting with # are ignored.
+#
+# Copy this file to ~/.kwiknote/config/titles.conf and edit as needed.
+# If a repo name has no entry here, the folder name is used as-is.
+
+# Examples:
+# my-company-backend=Backend API
+# fe-v2=Frontend (React)
+# infra-terraform=Infrastructure
+# personal-blog=Blog

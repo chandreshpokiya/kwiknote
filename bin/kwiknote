@@ -1,0 +1,509 @@
+#!/usr/bin/env bash
+# kwiknote CLI — view, manage, and AI-summarise your daily commit notes
+
+set -euo pipefail
+
+NOTES_HOME="${KWIKNOTE_DIR:-$HOME/.kwiknote}"
+NOTES_DIR="$NOTES_HOME/notes"
+VERSION_FILE="$NOTES_HOME/.version"
+AUTH_FILE="$NOTES_HOME/config/.auth"
+CONFIG_DIR="$NOTES_HOME/config"
+
+# ── Colours ───────────────────────────────────────────────────────────────────
+if [ -t 1 ] && command -v tput >/dev/null 2>&1; then
+    C_GREEN="$(tput setaf 2)"  C_YELLOW="$(tput setaf 3)"  C_CYAN="$(tput setaf 6)"
+    C_RED="$(tput setaf 1)"    C_BOLD="$(tput bold)"        C_DIM="$(tput dim 2>/dev/null || true)"
+    C_RESET="$(tput sgr0)"
+else
+    C_GREEN="" C_YELLOW="" C_CYAN="" C_RED="" C_BOLD="" C_DIM="" C_RESET=""
+fi
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+_die()   { printf '%serror:%s %s\n' "$C_RED"    "$C_RESET" "$*" >&2; exit 1; }
+_ok()    { printf '%s✔%s  %s\n'    "$C_GREEN"   "$C_RESET" "$*"; }
+_info()  { printf '%s\n' "$*"; }
+_warn()  { printf '%s!%s  %s\n'    "$C_YELLOW"  "$C_RESET" "$*" >&2; }
+_step()  { printf '\n%s▶%s  %s\n'  "$C_CYAN"    "$C_RESET" "$*"; }
+_dim()   { printf '%s%s%s\n'       "$C_DIM"     "$*" "$C_RESET"; }
+
+_version() {
+    if [ -f "$VERSION_FILE" ]; then
+        printf 'kwiknote %s\n' "$(cat "$VERSION_FILE")"
+    else
+        printf 'kwiknote (version unknown)\n'
+    fi
+}
+
+_usage() {
+    cat <<EOF
+${C_BOLD}Usage:${C_RESET} kwiknote <command> [options]
+
+${C_BOLD}Viewing notes:${C_RESET}
+  today              Show today's notes
+  yesterday          Show yesterday's notes
+  date <YYYY-MM-DD>  Show notes for a specific date
+  list               List all available note files
+  summary [date]     Print commit summary grouped by project
+  open [date]        Open note file in \$EDITOR
+  path [date]        Print path to a note file
+
+${C_BOLD}AI update generation:${C_RESET}
+  login              Set up AI provider (Gemini or OpenAI)
+  generate [date]    Generate an AI update list and append it to the note file
+  whoami             Show the currently configured AI provider and key
+
+${C_BOLD}Other:${C_RESET}
+  version            Show version
+  help               Show this help
+
+${C_BOLD}Environment variables:${C_RESET}
+  KWIKNOTE_DIR       Override the notes home directory (default: ~/.kwiknote)
+  KWIKNOTE_DRY_RUN   Set to 1 to make the hook print instead of write
+  KWIKNOTE_VERBOSE   Set to 1 for verbose hook output
+  KWIKNOTE_SKIP_WIP  Set to 1 to skip WIP/fixup!/squash! commits
+
+EOF
+}
+
+# ── Date utilities ────────────────────────────────────────────────────────────
+_resolve_date() {
+    local arg="${1:-today}"
+    case "$arg" in
+        today)     date '+%Y-%m-%d' ;;
+        yesterday) date -v-1d '+%Y-%m-%d' 2>/dev/null || date -d 'yesterday' '+%Y-%m-%d' ;;
+        *)         printf '%s' "$arg" ;;
+    esac
+}
+
+_note_path() {
+    local resolved_date
+    resolved_date="$(_resolve_date "${1:-today}")"
+    printf '%s/%s.md' "$NOTES_DIR" "$resolved_date"
+}
+
+# ── Note viewers ──────────────────────────────────────────────────────────────
+_show() {
+    local note_file
+    note_file="$(_note_path "${1:-today}")"
+    if [ ! -f "$note_file" ]; then
+        _info "No notes found for ${1:-today}. (looked in $note_file)"
+        exit 0
+    fi
+    cat "$note_file"
+}
+
+_list() {
+    if [ ! -d "$NOTES_DIR" ]; then
+        _info "Notes directory does not exist yet: $NOTES_DIR"
+        exit 0
+    fi
+    local count=0
+    for f in "$NOTES_DIR"/*.md; do
+        [ -f "$f" ] || continue
+        printf '%s\n' "$(basename "$f" .md)"
+        count=$((count + 1))
+    done
+    [ "$count" -eq 0 ] && _info "(no notes yet)"
+}
+
+_summary() {
+    local note_file
+    note_file="$(_note_path "${1:-today}")"
+    [ -f "$note_file" ] || { _info "No notes found for ${1:-today}."; exit 0; }
+
+    local date_label project commit_count total_commits
+    date_label="$(_resolve_date "${1:-today}")"
+    total_commits=0
+    project=""
+    commit_count=0
+
+    printf '=== Summary for %s ===\n\n' "$date_label"
+
+    while IFS= read -r line; do
+        case "$line" in
+            "## "*)
+                if [ -n "$project" ] && [ "$commit_count" -gt 0 ]; then
+                    printf '  %d commit(s)\n' "$commit_count"
+                fi
+                project="${line#"## "}"
+                commit_count=0
+                printf '\n%s\n' "$project"
+                ;;
+            "- ["*)
+                commit_count=$((commit_count + 1))
+                total_commits=$((total_commits + 1))
+                printf '  %s\n' "$line"
+                ;;
+        esac
+    done < "$note_file"
+
+    [ -n "$project" ] && [ "$commit_count" -gt 0 ] && printf '  %d commit(s)\n' "$commit_count"
+    printf '\nTotal commits: %d\n' "$total_commits"
+}
+
+_open() {
+    local note_file
+    note_file="$(_note_path "${1:-today}")"
+    local editor="${EDITOR:-vi}"
+    if [ ! -f "$note_file" ]; then
+        mkdir -p "$NOTES_DIR"
+        printf '# %s\n\n(no commits yet)\n' "$(_resolve_date "${1:-today}")" > "$note_file"
+    fi
+    "$editor" "$note_file"
+}
+
+# ── Auth helpers ──────────────────────────────────────────────────────────────
+
+_load_auth() {
+    _PROVIDER=""
+    _API_KEY=""
+    [ -f "$AUTH_FILE" ] || return 0
+    while IFS='=' read -r key val; do
+        case "$key" in
+            PROVIDER) _PROVIDER="$val" ;;
+            API_KEY)  _API_KEY="$val"  ;;
+        esac
+    done < "$AUTH_FILE"
+}
+
+_save_auth() {
+    local provider="$1" key="$2"
+    mkdir -p "$CONFIG_DIR"
+    printf 'PROVIDER=%s\nAPI_KEY=%s\n' "$provider" "$key" > "$AUTH_FILE"
+    chmod 600 "$AUTH_FILE"
+}
+
+_open_browser() {
+    local url="$1"
+    if command -v open >/dev/null 2>&1; then
+        open "$url"
+    elif command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$url" >/dev/null 2>&1 &
+    else
+        _warn "Could not detect a browser launcher. Open this URL manually:"
+        printf '  %s\n' "$url"
+    fi
+}
+
+_read_secret() {
+    local prompt="$1" value
+    printf '%s' "$prompt"
+    if [ -t 0 ]; then
+        stty -echo 2>/dev/null || true
+        IFS= read -r value
+        stty echo 2>/dev/null || true
+        printf '\n'
+    else
+        IFS= read -r value
+    fi
+    printf '%s' "$value"
+}
+
+# ── login command ─────────────────────────────────────────────────────────────
+_login() {
+    printf '\n%s%s AI provider setup %s%s\n\n' "$C_BOLD" "────" "────" "$C_RESET"
+
+    printf '%sChoose your AI provider:%s\n\n' "$C_BOLD" "$C_RESET"
+    printf '  %s1)%s Gemini Flash  %s(Google — free tier, no billing required)%s\n' \
+        "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf '  %s2)%s OpenAI        %s(ChatGPT — paid, ~$0.00001 per summary)%s\n\n' \
+        "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+
+    local choice
+    printf 'Enter choice [1/2] (default: 1): '
+    read -r choice
+    choice="${choice:-1}"
+
+    local provider key_url
+    case "$choice" in
+        1)
+            provider="gemini"
+            key_url="https://aistudio.google.com/app/apikey"
+            printf '\n%sOpening Google AI Studio in your browser...%s\n' "$C_CYAN" "$C_RESET"
+            printf '%sSign in with your Google account, then click "Create API key".%s\n\n' "$C_DIM" "$C_RESET"
+            _open_browser "$key_url"
+            sleep 1
+            ;;
+        2)
+            provider="openai"
+            key_url="https://platform.openai.com/api-keys"
+            printf '\n%sOpening OpenAI platform in your browser...%s\n' "$C_CYAN" "$C_RESET"
+            printf '%sSign in, then click "Create new secret key".%s\n\n' "$C_DIM" "$C_RESET"
+            _open_browser "$key_url"
+            sleep 1
+            ;;
+        *)
+            _die "Invalid choice. Run 'kwiknote login' again."
+            ;;
+    esac
+
+    local api_key
+    api_key="$(_read_secret "Paste your API key here: ")"
+
+    [ -z "$api_key" ] && _die "No API key entered. Run 'kwiknote login' to try again."
+
+    _step "Validating API key..."
+    if _validate_key "$provider" "$api_key"; then
+        _save_auth "$provider" "$api_key"
+        _ok "Logged in with $provider. Key saved to $(printf '%s' "$AUTH_FILE" | sed "s|$HOME|~|")."
+        printf '\n%sRun:%s  kwiknote generate\n\n' "$C_DIM" "$C_RESET"
+    else
+        _die "API key validation failed. Check the key and try again."
+    fi
+}
+
+_validate_key() {
+    local provider="$1" api_key="$2" http_code
+
+    case "$provider" in
+        gemini)
+            http_code="$(curl -s -o /dev/null -w '%{http_code}' \
+                -H "Content-Type: application/json" \
+                -d '{"contents":[{"parts":[{"text":"hi"}]}]}' \
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent?key=${api_key}")"
+            ;;
+        openai)
+            http_code="$(curl -s -o /dev/null -w '%{http_code}' \
+                -H "Authorization: Bearer ${api_key}" \
+                -H "Content-Type: application/json" \
+                -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":1}' \
+                "https://api.openai.com/v1/chat/completions")"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    [ "$http_code" = "200" ]
+}
+
+_whoami() {
+    _load_auth
+    if [ -z "$_PROVIDER" ]; then
+        _info "No AI provider configured. Run: kwiknote login"
+        exit 0
+    fi
+    _info "Provider : $_PROVIDER"
+    local visible="${_API_KEY:0:6}...${_API_KEY: -4}"
+    _info "API key  : $visible"
+}
+
+# ── AI API call ───────────────────────────────────────────────────────────────
+
+_ai_call() {
+    local provider="$1" api_key="$2" prompt="$3"
+    case "$provider" in
+        gemini) _ai_call_gemini "$api_key" "$prompt" ;;
+        openai) _ai_call_openai "$api_key" "$prompt" ;;
+        *)      _die "Unknown provider '$provider'. Run 'kwiknote login' to reconfigure." ;;
+    esac
+}
+
+_json_escape() {
+    printf '%s' "$1" \
+        | sed 's/\\/\\\\/g' \
+        | sed 's/"/\\"/g' \
+        | sed 's/'"$(printf '\t')"'/\\t/g' \
+        | awk '{printf "%s\\n", $0}' \
+        | sed '$ s/\\n$//'
+}
+
+_ai_call_gemini() {
+    local api_key="$1" prompt="$2"
+    local escaped_prompt tmpbody tmpout http_code
+    escaped_prompt="$(_json_escape "$prompt")"
+    tmpbody="$(mktemp)"
+    tmpout="$(mktemp)"
+
+    printf '{"contents":[{"parts":[{"text":"%s"}]}],"generationConfig":{"temperature":0.4,"maxOutputTokens":1024}}' \
+        "$escaped_prompt" > "$tmpbody"
+
+    http_code="$(curl -s -w '%{http_code}' -o "$tmpout" \
+        -H "Content-Type: application/json" \
+        -d "@$tmpbody" \
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent?key=${api_key}")"
+    rm -f "$tmpbody"
+
+    if [ "$http_code" != "200" ]; then
+        _warn "Gemini API returned HTTP $http_code"
+        cat "$tmpout" >&2; rm -f "$tmpout"; return 1
+    fi
+
+    if command -v jq >/dev/null 2>&1; then
+        jq -r '.candidates[0].content.parts[0].text' "$tmpout"
+    else
+        grep -o '"text":"[^"]*"' "$tmpout" | head -1 | sed 's/"text":"//;s/"$//' \
+            | sed 's/\\n/\n/g' | sed 's/\\t/\t/g' | sed 's/\\"/"/g'
+    fi
+    rm -f "$tmpout"
+}
+
+_ai_call_openai() {
+    local api_key="$1" prompt="$2"
+    local escaped_prompt tmpbody tmpout http_code
+    escaped_prompt="$(_json_escape "$prompt")"
+    tmpbody="$(mktemp)"
+    tmpout="$(mktemp)"
+
+    printf '{"model":"gpt-4o-mini","messages":[{"role":"system","content":"You are a developer assistant that writes clear, concise daily work update summaries from git commit logs."},{"role":"user","content":"%s"}],"temperature":0.4,"max_tokens":1024}' \
+        "$escaped_prompt" > "$tmpbody"
+
+    http_code="$(curl -s -w '%{http_code}' -o "$tmpout" \
+        -H "Authorization: Bearer ${api_key}" \
+        -H "Content-Type: application/json" \
+        -d "@$tmpbody" \
+        "https://api.openai.com/v1/chat/completions")"
+    rm -f "$tmpbody"
+
+    if [ "$http_code" != "200" ]; then
+        _warn "OpenAI API returned HTTP $http_code"
+        cat "$tmpout" >&2; rm -f "$tmpout"; return 1
+    fi
+
+    if command -v jq >/dev/null 2>&1; then
+        jq -r '.choices[0].message.content' "$tmpout"
+    else
+        grep -o '"content":"[^"]*"' "$tmpout" | head -1 | sed 's/"content":"//;s/"$//' \
+            | sed 's/\\n/\n/g' | sed 's/\\t/\t/g' | sed 's/\\"/"/g'
+    fi
+    rm -f "$tmpout"
+}
+
+# ── generate command ──────────────────────────────────────────────────────────
+
+AI_SECTION_MARKER="<!-- kwiknote:ai-update -->"
+
+_build_ai_prompt() {
+    local notes_content="$1"
+    cat <<EOF
+You are a senior developer writing a concise daily work update for a standup or changelog.
+
+Below are raw git commits grouped by project from today's work log.
+Each entry shows: [hash] [branch] commit-subject and an optional body.
+
+Your task:
+- Write a clean, human-readable "Daily Update" section.
+- Group items by project using bold project names as sub-headings.
+- Summarise each commit into a natural bullet point. Merge closely related commits into one point.
+- Use present-perfect tense ("Added", "Fixed", "Refactored", etc.).
+- Do NOT include hashes, branch names, or timestamps in the output.
+- Do NOT invent features that are not in the commit log.
+- Keep each bullet point to one sentence.
+- If a commit body has useful context, incorporate it briefly.
+- Output ONLY the bullet-point content. No preamble, no closing remarks.
+
+Format example:
+**project-alpha**
+- Added login retry logic with a 3-attempt limit before lockout
+- Improved error messages on failed authentication
+
+**project-beta**
+- Fixed empty cart crash that occurred during checkout on mobile
+
+---
+
+Here are today's commits:
+
+$notes_content
+EOF
+}
+
+_strip_ai_section() {
+    local file="$1"
+    if grep -qF "$AI_SECTION_MARKER" "$file" 2>/dev/null; then
+        local tmpfile
+        tmpfile="$(mktemp)"
+        awk "/$AI_SECTION_MARKER/{exit} {print}" "$file" > "$tmpfile"
+        awk 'NF{found=NR} found{print}' "$tmpfile" > "$file"
+        rm -f "$tmpfile"
+    fi
+}
+
+_extract_commit_content() {
+    local file="$1"
+    awk "/$AI_SECTION_MARKER/{exit} /^# [0-9]{4}-/{next} {print}" "$file"
+}
+
+_generate() {
+    local date_arg="${1:-today}"
+    local note_file
+    note_file="$(_note_path "$date_arg")"
+
+    [ -f "$note_file" ] || _die "No notes file found for $date_arg. (checked $note_file)"
+
+    _load_auth
+    if [ -z "$_PROVIDER" ] || [ -z "$_API_KEY" ]; then
+        _warn "No AI provider configured."
+        printf '\nRun this first:\n\n  %skwiknote login%s\n\n' "$C_BOLD" "$C_RESET"
+        exit 1
+    fi
+
+    command -v curl >/dev/null 2>&1 || _die "curl is required for AI generation but was not found in PATH."
+
+    local date_label
+    date_label="$(_resolve_date "$date_arg")"
+    local resolved_note="$NOTES_DIR/${date_label}.md"
+
+    _step "Reading notes for $date_label..."
+
+    local commit_content
+    commit_content="$(_extract_commit_content "$resolved_note")"
+
+    if ! printf '%s' "$commit_content" | grep -qE '^\- \['; then
+        _die "No commit entries found in $resolved_note. Nothing to generate."
+    fi
+
+    local prompt
+    prompt="$(_build_ai_prompt "$commit_content")"
+
+    _step "Sending to $_PROVIDER..."
+
+    local ai_output
+    ai_output="$(_ai_call "$_PROVIDER" "$_API_KEY" "$prompt")" || \
+        _die "AI call failed. Check your API key with: kwiknote whoami"
+
+    [ -z "$ai_output" ] && _die "AI returned an empty response. Try again."
+
+    _strip_ai_section "$resolved_note"
+
+    {
+        printf '\n%s\n' "$AI_SECTION_MARKER"
+        printf '\n---\n\n'
+        printf '## Daily Update\n'
+        printf '*Generated by kwiknote on %s using %s*\n\n' \
+            "$(date '+%Y-%m-%dT%H:%M:%S')" "$_PROVIDER"
+        printf '%s\n' "$ai_output"
+    } >> "$resolved_note"
+
+    _ok "AI update appended to $(printf '%s' "$resolved_note" | sed "s|$HOME|~|")"
+    printf '\n'
+
+    printf '%s─────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
+    printf '%s\n' "$ai_output"
+    printf '%s─────────────────────────────────────%s\n\n' "$C_DIM" "$C_RESET"
+}
+
+# ── Dispatch ──────────────────────────────────────────────────────────────────
+CMD="${1:-help}"
+shift || true
+
+case "$CMD" in
+    today)     _show today ;;
+    yesterday) _show yesterday ;;
+    date)
+        [ "${1:-}" ] || _die "date command requires an argument: YYYY-MM-DD"
+        _show "$1"
+        ;;
+    list)      _list ;;
+    summary)   _summary "${1:-today}" ;;
+    open)      _open "${1:-today}" ;;
+    path)
+        printf '%s\n' "$(_note_path "${1:-today}")"
+        ;;
+    login)     _login ;;
+    generate)  _generate "${1:-today}" ;;
+    whoami)    _whoami ;;
+    version)   _version ;;
+    help|--help|-h) _usage ;;
+    *) _die "unknown command: '$CMD'. Run 'kwiknote help' for usage." ;;
+esac

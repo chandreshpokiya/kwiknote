@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        run: echo "version=$(cat .version)" >> "$GITHUB_OUTPUT"
+
+      - name: Build release tarball
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          DIRNAME="kwiknote-${VERSION}"
+
+          mkdir -p "dist/$DIRNAME"
+          cp -r hooks bin config install.sh uninstall.sh README.md .version "dist/$DIRNAME/"
+
+          cd dist
+          tar --owner=0 --group=0 -czf "kwiknote-${VERSION}.tar.gz" "$DIRNAME/"
+          sha256sum "kwiknote-${VERSION}.tar.gz" > "kwiknote-${VERSION}.tar.gz.sha256"
+
+      - name: Build release zip
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          DIRNAME="kwiknote-${VERSION}"
+          cd dist
+          zip -r "kwiknote-${VERSION}.zip" "$DIRNAME/"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "v${{ steps.version.outputs.version }}"
+          body: |
+            ## Installation
+
+            ```bash
+            curl -L https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/kwiknote-${{ steps.version.outputs.version }}.tar.gz | tar xz
+            cd kwiknote-${{ steps.version.outputs.version }}
+            bash install.sh
+            ```
+
+            See [README](https://github.com/${{ github.repository }}#readme) for full instructions.
+          files: |
+            dist/kwiknote-${{ steps.version.outputs.version }}.tar.gz
+            dist/kwiknote-${{ steps.version.outputs.version }}.tar.gz.sha256
+            dist/kwiknote-${{ steps.version.outputs.version }}.zip
+          draft: false
+          prerelease: false

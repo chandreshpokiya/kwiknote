@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# kwiknote — post-commit hook
+# Appends commit info to a daily markdown notes file.
+# Delegates to the repo's own .git/hooks/post-commit if one exists.
+
+# ── Configuration ────────────────────────────────────────────────────────────
+NOTES_HOME="${KWIKNOTE_DIR:-$HOME/.kwiknote}"
+NOTES_DIR="$NOTES_HOME/notes"
+CONFIG_FILE="$NOTES_HOME/config/titles.conf"
+DRY_RUN="${KWIKNOTE_DRY_RUN:-}"
+VERBOSE="${KWIKNOTE_VERBOSE:-}"
+# ─────────────────────────────────────────────────────────────────────────────
+
+_log() { [ -n "$VERBOSE" ] && printf '[kwiknote] %s\n' "$*" >&2; }
+_warn() { printf '[kwiknote] WARNING: %s\n' "$*" >&2; }
+
+# ── Guard: must be inside a git repo ─────────────────────────────────────────
+REPO_DIR="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+    _warn "could not determine repo root; skipping note."
+    exit 0
+}
+
+# ── Collect commit metadata ───────────────────────────────────────────────────
+REPO_NAME="$(basename "$REPO_DIR")"
+BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo "detached")"
+COMMIT_HASH="$(git rev-parse --short HEAD 2>/dev/null)" || { _warn "could not get commit hash; skipping."; exit 0; }
+COMMIT_SUBJECT="$(git log -1 --pretty=%s 2>/dev/null)"
+COMMIT_BODY="$(git log -1 --pretty=%b 2>/dev/null)"
+
+# ── Portable ISO-8601 timestamp ───────────────────────────────────────────────
+# macOS (BSD date) does not support --iso-8601; GNU date does.
+# We format manually so both platforms produce the same output.
+if date --iso-8601=seconds >/dev/null 2>&1; then
+    TIMESTAMP="$(date --iso-8601=seconds)"
+else
+    # BSD date: build RFC3339-like string; insert colon in tz offset
+    _raw="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+    TIMESTAMP="${_raw%??}:${_raw#${_raw%??}}"
+fi
+
+TODAY="$(date '+%Y-%m-%d')"
+
+# ── Resolve friendly project title ───────────────────────────────────────────
+PROJECT_TITLE="$REPO_NAME"
+if [ -f "$CONFIG_FILE" ]; then
+    # Format: repo-folder-name=Friendly Title
+    _mapped="$(grep -E "^${REPO_NAME}=" "$CONFIG_FILE" 2>/dev/null | head -1 | cut -d'=' -f2-)"
+    if [ -n "$_mapped" ]; then
+        PROJECT_TITLE="$_mapped"
+        _log "mapped '$REPO_NAME' -> '$PROJECT_TITLE'"
+    fi
+fi
+
+# ── Skip WIP commits if configured ───────────────────────────────────────────
+if [ "${KWIKNOTE_SKIP_WIP:-}" = "1" ]; then
+    case "$COMMIT_SUBJECT" in
+        WIP*|wip*|"fixup!"*|"squash!"*)
+            _log "skipping WIP commit: $COMMIT_SUBJECT"
+            exit 0
+            ;;
+    esac
+fi
+
+# ── Build the entry text ──────────────────────────────────────────────────────
+_build_entry() {
+    printf -- '- [%s] [%s] %s\n' "$COMMIT_HASH" "$BRANCH" "$COMMIT_SUBJECT"
+    printf   '  - time: %s\n' "$TIMESTAMP"
+    if [ -n "$COMMIT_BODY" ]; then
+        # Print each non-blank body line indented
+        while IFS= read -r _line; do
+            [ -z "$_line" ] && continue
+            printf '  - %s\n' "$_line"
+        done <<EOF
+$COMMIT_BODY
+EOF
+    fi
+}
+
+# ── Dry-run mode ─────────────────────────────────────────────────────────────
+if [ -n "$DRY_RUN" ]; then
+    printf '[kwiknote] DRY RUN — would append to %s/%s.md:\n' "$NOTES_DIR" "$TODAY"
+    printf '  ## %s\n' "$PROJECT_TITLE"
+    _build_entry | sed 's/^/  /'
+    exit 0
+fi
+
+# ── Ensure notes directory exists ────────────────────────────────────────────
+mkdir -p "$NOTES_DIR" || { _warn "could not create $NOTES_DIR"; exit 0; }
+
+DAILY_FILE="$NOTES_DIR/${TODAY}.md"
+
+# ── Create file with date header if it is new ────────────────────────────────
+if [ ! -f "$DAILY_FILE" ]; then
+    printf '# %s\n' "$TODAY" > "$DAILY_FILE"
+    _log "created $DAILY_FILE"
+fi
+
+# ── Append project section header if not already present today ────────────────
+if ! grep -qxF "## ${PROJECT_TITLE}" "$DAILY_FILE" 2>/dev/null; then
+    printf '\n## %s\n' "$PROJECT_TITLE" >> "$DAILY_FILE"
+    _log "added section '## $PROJECT_TITLE'"
+fi
+
+# ── Append the commit entry ───────────────────────────────────────────────────
+_build_entry >> "$DAILY_FILE"
+_log "appended commit $COMMIT_HASH to $DAILY_FILE"
+
+# ── Delegate to any existing per-repo post-commit hook ───────────────────────
+LOCAL_HOOK="$REPO_DIR/.git/hooks/post-commit"
+if [ -x "$LOCAL_HOOK" ]; then
+    _log "delegating to local hook: $LOCAL_HOOK"
+    "$LOCAL_HOOK"
+fi
+
+exit 0
